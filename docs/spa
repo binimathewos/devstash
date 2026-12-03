@@ -1,0 +1,217 @@
+# Recommended Azure APIM Subscription Key Injection
+
+## 1. Recommendation
+
+Use **Azure Front Door Standard/Premium (or an existing Application Gateway v2)** to inject APIM subscription keys into outbound origin requests using HTTP header rewrite rules. No dedicated BFF, Azure Function, or changes to the existing .NET Web API are required for injection.
+
+This recommendation assumes gateway configuration is an approved location for subscription keys. If runtime Key Vault-backed secret retrieval is mandatory, use a server-side reverse proxy instead.
+
+## 2. Option A — Azure Front Door architecture
+
+The strict governance design below assumes both SPA static content and REST APIs must traverse APIM.
+
+```mermaid
+flowchart TD
+    B[Browser / React SPA] -->|HTTPS - no subscription key| F[Azure Front Door + WAF]
+    F --> S[SPA route: /*]
+    F --> A[API route: /api/*]
+    S -->|Inject SPA subscription key| P[Azure API Management]
+    A -->|Inject dedicated API consumer key + forward user token| P
+    P --> SP[SPA API / SPA Product]
+    P --> AP[REST API / Web API Product]
+    SP --> H[Azure App Service - Vite static files]
+    AP --> W[Existing ASP.NET Core Web API]
+    K[Azure Key Vault] -. Deployment-time secret retrieval .-> F
+```
+
+Key Vault is the source of the secret for deployment automation, not a live secret reference in the Front Door rewrite rule. The resolved key remains in gateway configuration.
+
+## 3. Runtime sequence
+
+```mermaid
+sequenceDiagram
+    participant B as Browser
+    participant F as Azure Front Door
+    participant P as APIM
+    participant S as SPA Hosting
+    participant W as Existing Web API
+    B->>F: GET / (no key)
+    F->>P: GET /spa/ + SPA key
+    P->>P: Validate subscription
+    P->>S: GET / (strip key)
+    S-->>P: HTML
+    P-->>F: HTML
+    F-->>B: HTML
+    Note over B,S: JS and CSS follow the same static route on cache misses
+    B->>F: GET /api/users + user access token
+    F->>P: GET /api/users + API key + token
+    P->>P: Validate subscription and token
+    P->>W: GET /api/users + token (strip key)
+    W-->>P: JSON
+    P-->>F: JSON
+    F-->>B: JSON
+```
+
+The key is injected into an HTTP request after it leaves the browser. It is never inserted into the SPA bundle or returned to the browser. Loading the SPA does not establish an APIM subscription session; each request reaching APIM must carry a valid key.
+
+## 4. Routing and subscription ownership
+
+| Public path | APIM path (illustrative) | Subscription | Destination |
+|---|---|---|---|
+| `/api/*` | `/api/*` | Dedicated SPA consumer subscription scoped to Web API product | Existing Web API |
+| `/*` | `/spa/*` | Dedicated subscription scoped to SPA product | SPA hosting |
+
+Configure `/api` separately if it is a valid endpoint. The more specific API route takes precedence over the catch-all. Configure explicit path rewrites to match the actual APIM API suffixes and origin paths. APIM products group APIs; they are not themselves URL routes.
+
+If governance instead requires the SPA's own product key to authorize REST calls, associate the approved REST APIs with the SPA product and use that product-scoped subscription for those calls. Confirm this ownership model with governance; do not reuse another application's key.
+
+## 5. Option A — Front Door implementation steps
+
+1. Build React with `npm ci` and `npm run build`. Deploy `dist` to the existing Azure static hosting environment (for example App Service with a static web server). Configure SPA fallback to `index.html` for client-side routes, excluding API paths and missing static assets.
+2. Configure APIM APIs and products. Enable subscription requirements at the relevant API and product levels, publish products, and create dedicated product-scoped subscriptions per environment. Avoid all-access subscriptions and unintended open products.
+3. Store the primary/secondary keys securely in Key Vault. Use a restricted CI/CD identity to retrieve the active key when provisioning gateway rules. Do not output secrets in pipeline logs, deployment outputs, or source control.
+4. Configure Front Door origins and routes targeting APIM. Set the origin host header and TLS settings to match APIM. Configure the `/api/*` and `/*` route-specific rule sets and path rewrites.
+5. Add a **Modify request header** action to each rule set: operator `Overwrite`, header `Ocp-Apim-Subscription-Key`, value the appropriate subscription key. Reject client-supplied subscription-key query parameters (including custom configured names). Do not inject keys into response headers.
+6. Configure APIM operations for the SPA root and static/deep-link paths, if required, and the existing REST API operations. Strip the subscription header and query parameter before forwarding to backends. Validate user tokens, scopes and roles for protected REST endpoints at API/global scope; preserve backend authorization.
+7. Restrict APIM ingress to the trusted gateway, preferably using supported private connectivity where available. For public Front Door origins, combine network restrictions with validation of the specific Front Door instance identifier. Restrict direct backend access to APIM. Validate the chosen Azure tiers and networking capabilities.
+8. Disable caching on authenticated API routes. If every static request must be validated by APIM, disable Front Door caching for SPA routes too; otherwise cache hits bypass APIM. Configure health probes for an approved endpoint that can respond without exposing protected content; do not assume route header rules apply to probes.
+9. Deploy and verify the browser, gateway, APIM and backend flows. Monitor errors and latency without logging keys or tokens.
+
+### Example Front Door rule action (Bicep fragment)
+
+```bicep
+@secure()
+param apimSubscriptionKey string
+
+// Include this object in the appropriate rule's actions array.
+var injectKeyAction = {
+  name: 'ModifyRequestHeader'
+  parameters: {
+    typeName: 'DeliveryRuleHeaderActionParameters'
+    headerAction: 'Overwrite'
+    headerName: 'Ocp-Apim-Subscription-Key'
+    value: apimSubscriptionKey
+  }
+}
+```
+
+A secure deployment parameter protects the parameter handling, but does not make the stored rewrite configuration a Key Vault secret. Restrict management-plane read/write permissions and protect exported configurations and infrastructure state.
+
+### React example
+
+```typescript
+const response = await fetch('/api/users', {
+  headers: { Authorization: `Bearer ${accessToken}` }
+});
+```
+
+No `VITE_APIM_KEY` or client-side key retrieval endpoint is needed. The example assumes the existing authentication flow supplies an access token accepted by APIM and the Web API.
+
+## 6. Option B — Azure Application Gateway v2
+
+Use an existing Application Gateway Standard_v2 or WAF_v2 when regional ingress or private VNet connectivity to APIM is preferred. No dedicated BFF or changes to the existing Web API are needed for header injection.
+
+```mermaid
+flowchart TD
+    B[Browser / React SPA] -->|HTTPS - no subscription key| G[Application Gateway v2 / WAF]
+    G --> S[Default SPA route]
+    G --> A[API route: /api/*]
+    S -->|Rewrite request header: SPA key| P[Azure API Management]
+    A -->|Rewrite request header: API consumer key + user token| P
+    P --> SP[SPA Product / static content API]
+    P --> AP[Web API Product / REST API]
+    SP --> H[Azure App Service - React static files]
+    AP --> W[Existing ASP.NET Core Web API]
+    K[Azure Key Vault] -. Deployment-time secret retrieval .-> G
+```
+
+### Runtime sequence
+
+```mermaid
+sequenceDiagram
+    participant B as Browser
+    participant G as Application Gateway
+    participant P as APIM
+    participant S as SPA Hosting
+    participant W as Existing Web API
+    B->>G: GET / (no key)
+    G->>P: GET /spa/ + SPA key
+    P->>S: Validate subscription and forward static request
+    S-->>P: HTML
+    P-->>G: HTML
+    G-->>B: HTML
+    B->>G: GET /api/users + user token
+    G->>P: GET /api/users + API consumer key + token
+    P->>W: Validate credentials and forward REST request
+    W-->>P: JSON
+    P-->>G: JSON
+    G-->>B: JSON
+```
+
+### Implementation steps
+
+1. Configure a v2 Application Gateway with an HTTPS listener for the SPA domain and WAF if required.
+2. Configure the APIM gateway hostname as a backend pool target. Use HTTPS backend settings, correct host name/SNI and trusted certificates. For private APIM, configure VNet connectivity and private DNS as supported by the APIM tier.
+3. Create a path-based routing rule with `/api` and `/api/*` mapped to APIM and a default SPA route. Put specific paths before wildcard paths. Use separate rewrite sets for the API and SPA paths, and rewrite the SPA URL to `/spa/...` if needed by the APIM API suffix.
+4. Under **Application Gateway → Rewrites**, create the two rewrite sets. Associate each with the corresponding path rule (or default path configuration). Set the **request** header `Ocp-Apim-Subscription-Key` to the appropriate dedicated subscription key. Setting the header replaces any client-supplied value. Preserve the Authorization header.
+5. Configure APIM and origin access restrictions, token validation, query-key rejection, and secret stripping as described for Option A. Restrict APIM to the gateway's trusted network path. Configure a suitable custom health probe; do not assume request rewrite rules apply to probes.
+6. Provision keys from Key Vault through restricted deployment automation, verify routing and rotate keys using the shared procedure below.
+
+| Rewrite setting | SPA route | REST API route |
+|---|---|---|
+| Header type | Request | Request |
+| Header name | `Ocp-Apim-Subscription-Key` | `Ocp-Apim-Subscription-Key` |
+| Action | Set | Set |
+| Value | SPA product key | Dedicated API consumer key |
+
+Application Gateway rewrite values are stored in gateway configuration, not resolved from Key Vault at runtime. Key Vault integration for TLS certificates does not extend to arbitrary rewrite header values.
+
+### Choosing between the two gateways
+
+| Criterion | Front Door Standard/Premium | Application Gateway v2 |
+|---|---|---|
+| Ingress | Global edge | Regional, VNet-based |
+| Private APIM access | Premium Private Link where supported | VNet connectivity and DNS where supported |
+| Header injection | Rule set | Rewrite set |
+| WAF | Supported; capabilities depend on tier | WAF_v2 |
+| Static caching | Optional; disable if APIM must validate every request | No CDN caching |
+| Runtime Key Vault header reference | No | No |
+| Dedicated BFF | Not required | Not required |
+| Best fit | Public/global SPA ingress | Existing regional or private enterprise ingress |
+
+Prefer whichever gateway is already approved and deployed. Both require governance approval for storing keys in gateway configuration.
+
+## 7. Simpler alternative if static content need not traverse APIM
+
+```mermaid
+flowchart TD
+    B[Browser] --> F[Azure Front Door + WAF]
+    F -->|/* - no key| S[React SPA Hosting]
+    F -->|/api/* - inject consumer key| P[APIM - subscription + token validation]
+    P --> W[Existing .NET Web API]
+```
+
+The same split routing works with Application Gateway v2: point the default route directly to SPA hosting and associate the API rewrite set only with the APIM route.
+
+This is technically preferable for a static SPA, but only if governance approves static delivery outside APIM. The SPA can still have a dedicated product-scoped subscription for consuming approved REST APIs.
+
+## 8. Key rotation and security
+
+- Regenerate the unused secondary key, update Key Vault and deploy the gateway rule with the new key.
+- Verify propagation and successful requests across gateway instances before revoking the old key.
+- Restrict routes and enforce user-level authorization. Gateway injection grants callers access to the subscription, not proof of user identity.
+- Do not expose keys through logs, traces, errors, redirects, or backend echo endpoints.
+- Test missing/invalid keys at APIM, invalid tokens, unauthorized users, direct-origin access, SPA refreshes, and key rotation.
+
+## 9. Decision and limitations
+
+Prefer infrastructure-level injection over adding a proxy to the existing Web API. The latter creates a Web API → APIM → same Web API round trip and requires a pre-APIM ingress exception. If storing keys in gateway configuration is prohibited, a Key Vault-backed NGINX/YARP reverse proxy is the alternative; it need not implement business logic or a full BFF.
+
+Confirm static-content governance, subscription ownership, gateway secret-storage approval, and network topology before implementation. The examples are architectural guidance, not a tested deployment template.
+
+## References
+
+- [Azure Front Door rule set actions](https://learn.microsoft.com/en-us/azure/frontdoor/front-door-rules-engine-actions)
+- [Azure Application Gateway HTTP header rewrite](https://learn.microsoft.com/en-us/azure/application-gateway/rewrite-http-headers)
+- [APIM subscriptions](https://learn.microsoft.com/en-us/azure/api-management/api-management-subscriptions)
+- [Secure Azure Front Door origins](https://learn.microsoft.com/en-us/azure/frontdoor/origin-security)
