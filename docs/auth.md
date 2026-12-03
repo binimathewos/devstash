@@ -1,3 +1,15 @@
+The proposed approach uses Azure Front Door or Azure Application Gateway to inject APIM subscription keys into outgoing requests before forwarding them to APIM.
+
+The gateway applies path-based routing to inject the appropriate subscription key for SPA static content (/*) and REST API requests (/api/*). APIM continues to enforce subscription validation and existing authentication and authorization policies.
+
+Key benefits:
+- No APIM subscription keys exposed to the browser.
+- No dedicated BFF or additional backend service.
+- No changes to the existing Web API for key injection.
+- Minimal changes to the React SPA.
+- Maintains APIM governance and subscription enforcement.
+
+
 I want to add a new REST API feature to the existing ASP.NET Core Web API solution.
 
 Feature: [Feature Name]
